@@ -1,0 +1,299 @@
+// Ping Pong Elo — Slack bot on an ESP32 (Arduino framework).
+//
+// Connects OUTBOUND to Slack via Socket Mode (a single wss:// WebSocket),
+// so no public URL / port forwarding / open firewall is needed. Slash
+// commands arrive as JSON envelopes; we reply inside the WebSocket ack.
+//
+// Libraries (Arduino Library Manager):
+//   - ArduinoJson        (v7+)   by Benoit Blanchon
+//   - WebSockets         (arduinoWebSockets) by Markus Sattler / Links2004
+// Built into the ESP32 core: WiFi, WiFiClientSecure, HTTPClient, LittleFS.
+//
+// See README.md for board settings and flashing steps.
+
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <WebSocketsClient.h>
+#include <ArduinoJson.h>
+#include <LittleFS.h>
+#include <math.h>
+
+#include "config.h"   // WIFI_SSID / WIFI_PASS / SLACK_APP_TOKEN (+ optional ELO_*)
+#include "elo.h"
+#include "store.h"
+
+WebSocketsClient webSocket;
+bool gConnected = false;
+unsigned long gLastAttempt = 0;
+
+// ---- text helpers ---------------------------------------------------------
+String pad(const String& s, int w, bool right) {
+  String r = s;
+  while ((int)r.length() < w) r = right ? " " + r : r + " ";
+  return r;
+}
+
+// Parse "<@U1|alice> 21 <@U2|bob> 15" into mentions + integers.
+// Counts ALL occurrences (so callers can require exactly two of each);
+// only the first `maxN` are stored.
+void parseCommandText(const String& text,
+                      String ids[], String handles[], int& mCount,
+                      long vals[], int& vCount, int maxN) {
+  mCount = 0;
+  vCount = 0;
+  int i = 0, n = text.length();
+  while (i < n) {
+    char c = text.charAt(i);
+    if (c == '<' && i + 1 < n && text.charAt(i + 1) == '@') {
+      int j = text.indexOf('>', i);
+      if (j < 0) break;
+      String inner = text.substring(i + 2, j);  // "U1|alice" or "U1"
+      String id = inner, handle = "";
+      int bar = inner.indexOf('|');
+      if (bar >= 0) { id = inner.substring(0, bar); handle = inner.substring(bar + 1); }
+      if (mCount < maxN) { ids[mCount] = id; handles[mCount] = handle; }
+      mCount++;
+      i = j + 1;
+    } else if (c >= '0' && c <= '9') {
+      long v = 0;
+      while (i < n) {
+        char d = text.charAt(i);
+        if (d < '0' || d > '9') break;
+        v = v * 10 + (d - '0');
+        i++;
+      }
+      if (vCount < maxN) vals[vCount] = v;
+      vCount++;
+    } else {
+      i++;
+    }
+  }
+}
+
+// ---- Socket Mode acks -----------------------------------------------------
+void ackEnvelope(const String& envId) {
+  JsonDocument a;
+  a["envelope_id"] = envId;
+  String s;
+  serializeJson(a, s);
+  webSocket.sendTXT(s);
+}
+
+// inChannel=true posts to the channel; false replies privately (ephemeral).
+void ackWithText(const String& envId, const String& text, bool inChannel) {
+  JsonDocument a;
+  a["envelope_id"] = envId;
+  JsonObject p = a["payload"].to<JsonObject>();
+  if (inChannel) p["response_type"] = "in_channel";
+  p["text"] = text;
+  String s;
+  serializeJson(a, s);
+  webSocket.sendTXT(s);
+}
+
+// ---- command handlers -----------------------------------------------------
+String buildScoreboard() {
+  Row rows[MAX_PLAYERS];
+  int n = dbCollectSorted(rows);
+  if (n == 0) return "No games played yet. Log one with `/score @you 21 @opp 15`.";
+
+  int nameW = 6;
+  for (int i = 0; i < n; i++)
+    if ((int)rows[i].name.length() > nameW) nameW = rows[i].name.length();
+
+  String header = pad("#", 2, true) + "  " + pad("Player", nameW, false) + "  " +
+                  pad("Elo", 4, true) + "  " + pad("W", 3, true) + "  " + pad("L", 3, true);
+  String sep = "";
+  for (int i = 0; i < (int)header.length(); i++) sep += "-";
+
+  String out = "\xF0\x9F\x8F\x93 *Ping Pong Elo*\n```\n" + header + "\n" + sep + "\n";
+  for (int i = 0; i < n; i++) {
+    out += pad(String(i + 1), 2, true) + "  " + pad(rows[i].name, nameW, false) + "  " +
+           pad(String((int)lroundf(rows[i].rating)), 4, true) + "  " +
+           pad(String(rows[i].wins), 3, true) + "  " + pad(String(rows[i].losses), 3, true) + "\n";
+  }
+  out += "```";
+  return out;
+}
+
+void cmdScoreboard(const String& envId) {
+  ackWithText(envId, buildScoreboard(), true);
+}
+
+void cmdUndo(const String& envId) {
+  UndoResult u = dbUndo();
+  if (!u.ok) { ackWithText(envId, "Nothing to undo - no match recorded yet.", false); return; }
+  String msg = "\xE2\x86\xA9\xEF\xB8\x8F Undid: *" + u.winnerName + "* beat *" + u.loserName + "*  " +
+               String(u.winnerScore) + "-" + String(u.loserScore) + "\n";
+  msg += "> " + u.winnerName + "  " + String((int)lroundf(u.winnerRating)) + "\n";
+  msg += "> " + u.loserName + "  " + String((int)lroundf(u.loserRating));
+  ackWithText(envId, msg, true);
+}
+
+void cmdRegister(const String& envId, const String& text) {
+  String ids[8], handles[8];
+  long vals[8];
+  int mc, vc;
+  parseCommandText(text, ids, handles, mc, vals, vc, 8);
+
+  if (mc == 0) {  // no mentions => list current players
+    Row rows[MAX_PLAYERS];
+    int n = dbCollectSorted(rows);
+    if (n == 0) { ackWithText(envId, "No players registered yet. Try `/register @alice @bob`.", false); return; }
+    String out = "*Registered players:*";
+    for (int i = 0; i < n; i++)
+      out += "\n\xE2\x80\xA2 " + rows[i].name + "  (" + String((int)lroundf(rows[i].rating)) + ")";
+    ackWithText(envId, out, false);
+    return;
+  }
+
+  String added = "", already = "";
+  int cap = mc < 8 ? mc : 8;
+  for (int i = 0; i < cap; i++) {
+    String nm = handles[i].length() ? handles[i] : ids[i];
+    if (dbRegister(ids[i].c_str(), nm.c_str())) added += (added.length() ? ", " : "") + nm;
+    else already += (already.length() ? ", " : "") + nm;
+  }
+  String out = "";
+  if (added.length()) out += "Registered: " + added;
+  if (already.length()) { if (out.length()) out += "\n"; out += "Already tracked: " + already; }
+  ackWithText(envId, out, false);
+}
+
+void cmdScore(const String& envId, const String& text) {
+  String ids[4], handles[4];
+  long vals[4];
+  int mc, vc;
+  parseCommandText(text, ids, handles, mc, vals, vc, 4);
+
+  if (mc != 2 || vc != 2) {
+    ackWithText(envId, "Usage: `/score @you 21 @opponent 15`\nGive exactly two players and two scores.", false);
+    return;
+  }
+  if (ids[0] == ids[1]) { ackWithText(envId, "A player can't play against themselves. \xF0\x9F\x8F\x93", false); return; }
+  if (vals[0] == vals[1]) { ackWithText(envId, "Ping pong games can't tie - one score must be higher.", false); return; }
+
+  String n0 = handles[0].length() ? handles[0] : ids[0];
+  String n1 = handles[1].length() ? handles[1] : ids[1];
+  if (!dbExists(ids[0].c_str())) dbRegister(ids[0].c_str(), n0.c_str());
+  if (!dbExists(ids[1].c_str())) dbRegister(ids[1].c_str(), n1.c_str());
+
+  String winId, loseId;
+  long ws, ls;
+  if (vals[0] > vals[1]) { winId = ids[0]; loseId = ids[1]; ws = vals[0]; ls = vals[1]; }
+  else { winId = ids[1]; loseId = ids[0]; ws = vals[1]; ls = vals[0]; }
+
+  MatchResult r = dbRecord(winId.c_str(), loseId.c_str(), ws, ls);
+  String wName = String((const char*)(gDB["players"][winId]["name"] | winId.c_str()));
+  String lName = String((const char*)(gDB["players"][loseId]["name"] | loseId.c_str()));
+  int d = (int)lroundf(r.delta);
+
+  String msg = "\xF0\x9F\x8F\x93 *" + wName + "* beat *" + lName + "*  " + String(ws) + "-" + String(ls) + "\n";
+  msg += "> " + wName + "  " + String((int)lroundf(r.winnerRating)) + "  (+" + String(d) + ")\n";
+  msg += "> " + lName + "  " + String((int)lroundf(r.loserRating)) + "  (-" + String(d) + ")";
+  ackWithText(envId, msg, true);
+}
+
+// ---- incoming WebSocket messages -----------------------------------------
+void handleText(uint8_t* payload, size_t length) {
+  JsonDocument doc;
+  DeserializationError e = deserializeJson(doc, payload, length);
+  if (e) { Serial.printf("json parse error: %s\n", e.c_str()); return; }
+
+  String type = String((const char*)(doc["type"] | ""));
+  if (type == "hello") { Serial.println("Slack hello - ready for commands."); return; }
+  if (type == "disconnect") {  // Slack rotates connections periodically
+    Serial.println("Slack requested reconnect.");
+    webSocket.disconnect();
+    gConnected = false;
+    return;
+  }
+  if (!doc["envelope_id"].is<const char*>()) return;
+  String envId = String((const char*)doc["envelope_id"]);
+
+  if (type == "slash_commands") {
+    JsonObject p = doc["payload"].as<JsonObject>();
+    String command = String((const char*)(p["command"] | ""));
+    String text = String((const char*)(p["text"] | ""));
+    if (command == "/scoreboard") cmdScoreboard(envId);
+    else if (command == "/register") cmdRegister(envId, text);
+    else if (command == "/score") cmdScore(envId, text);
+    else if (command == "/undo") cmdUndo(envId);
+    else ackEnvelope(envId);
+  } else {
+    ackEnvelope(envId);  // ack anything else so Slack doesn't retry it
+  }
+}
+
+void webSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
+  switch (type) {
+    case WStype_CONNECTED:    gConnected = true;  Serial.println("WSS connected."); break;
+    case WStype_DISCONNECTED: gConnected = false; Serial.println("WSS disconnected."); break;
+    case WStype_TEXT:         handleText(payload, length); break;
+    case WStype_ERROR:        Serial.println("WSS error."); break;
+    default: break;
+  }
+}
+
+// ---- connection setup -----------------------------------------------------
+// Ask Slack for a fresh wss:// URL (single-use, short-lived).
+bool slackGetWsUrl(String& host, String& path) {
+  WiFiClientSecure client;
+  client.setInsecure();  // NOTE: skips TLS cert verification (see README)
+  HTTPClient https;
+  if (!https.begin(client, "https://slack.com/api/apps.connections.open")) return false;
+  https.addHeader("Authorization", String("Bearer ") + SLACK_APP_TOKEN);
+  https.addHeader("Content-Type", "application/x-www-form-urlencoded");
+  int code = https.POST("");
+  String body = https.getString();
+  https.end();
+  if (code != 200) { Serial.printf("connections.open HTTP %d: %s\n", code, body.c_str()); return false; }
+
+  JsonDocument doc;
+  if (deserializeJson(doc, body) || !(doc["ok"] | false)) {
+    Serial.printf("connections.open error: %s\n", body.c_str());
+    return false;
+  }
+  String url = String((const char*)(doc["url"] | ""));
+  if (!url.startsWith("wss://")) return false;
+  String rest = url.substring(6);
+  int slash = rest.indexOf('/');
+  if (slash < 0) return false;
+  host = rest.substring(0, slash);
+  path = rest.substring(slash);
+  return true;
+}
+
+void connectSocket() {
+  gLastAttempt = millis();
+  String host, path;
+  if (!slackGetWsUrl(host, path)) { Serial.println("Could not get WSS url; will retry."); return; }
+  Serial.printf("Connecting WSS to %s\n", host.c_str());
+  webSocket.beginSSL(host.c_str(), 443, path.c_str());
+  webSocket.enableHeartbeat(20000, 5000, 2);
+  webSocket.setReconnectInterval(15000);
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+  Serial.println("\nPing Pong Elo (ESP32) starting...");
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.print("WiFi");
+  while (WiFi.status() != WL_CONNECTED) { delay(400); Serial.print("."); }
+  Serial.printf("\nWiFi OK, IP %s\n", WiFi.localIP().toString().c_str());
+
+  if (!LittleFS.begin(true)) Serial.println("LittleFS mount failed!");
+  dbLoad();
+
+  webSocket.onEvent(webSocketEvent);
+  connectSocket();
+}
+
+void loop() {
+  webSocket.loop();
+  if (!gConnected && millis() - gLastAttempt > 5000) connectSocket();
+}

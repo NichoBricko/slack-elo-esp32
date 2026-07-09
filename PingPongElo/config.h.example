@@ -1,0 +1,15 @@
+// Copy this file to "config.h" and fill in your values.
+// config.h is git-ignored so your secrets don't get committed.
+#pragma once
+
+#define WIFI_SSID "your-wifi-name"
+#define WIFI_PASS "your-wifi-password"
+
+// App-level token from the Slack app > Basic Information > App-Level Tokens
+// (scope: connections:write). Starts with xapp-.
+// This is the ONLY Slack token the ESP32 needs at runtime.
+#define SLACK_APP_TOKEN "xapp-..."
+
+// --- optional tuning (uncomment to override defaults) ---
+// #define ELO_K 32        // bigger = ratings swing faster per game
+// #define ELO_START 1000  // rating each new player begins at
