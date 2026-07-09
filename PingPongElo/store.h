@@ -20,7 +20,7 @@
 #define ELO_K 32
 #endif
 
-#define MAX_PLAYERS 10
+#define MAX_PLAYERS 40
 static const char* DB_PATH = "/elo.json";
 
 JsonDocument gDB;  // { "players": {...}, "lastMatch": {...} }
@@ -40,6 +40,8 @@ struct MatchResult {
 
 struct UndoResult {
   bool ok;
+  String winnerId;   // Slack user ids, for <@id> mentions in the reply
+  String loserId;
   String winnerName;
   String loserName;
   long winnerScore;
@@ -145,6 +147,8 @@ inline UndoResult dbUndo() {
     u.loserName = loseId;
   }
 
+  u.winnerId = winId;
+  u.loserId = loseId;
   u.winnerRating = wBefore;
   u.loserRating = lBefore;
   u.ok = true;

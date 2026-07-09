@@ -102,18 +102,24 @@ String buildScoreboard() {
   for (int i = 0; i < n; i++)
     if ((int)rows[i].name.length() > nameW) nameW = rows[i].name.length();
 
+  int totalGames = 0;  // every match adds exactly one win
+  for (int i = 0; i < n; i++) totalGames += rows[i].wins;
+
   String header = pad("#", 2, true) + "  " + pad("Player", nameW, false) + "  " +
                   pad("Elo", 4, true) + "  " + pad("W", 3, true) + "  " + pad("L", 3, true);
   String sep = "";
   for (int i = 0; i < (int)header.length(); i++) sep += "-";
 
-  String out = "\xF0\x9F\x8F\x93 *Ping Pong Elo*\n```\n" + header + "\n" + sep + "\n";
+  String out = "\xF0\x9F\x8F\x93 *Ping Pong Elo*  \xC2\xB7  _" + String(totalGames) + " games played_\n";
+  out += "```\n" + header + "\n" + sep + "\n";
   for (int i = 0; i < n; i++) {
     out += pad(String(i + 1), 2, true) + "  " + pad(rows[i].name, nameW, false) + "  " +
            pad(String((int)lroundf(rows[i].rating)), 4, true) + "  " +
            pad(String(rows[i].wins), 3, true) + "  " + pad(String(rows[i].losses), 3, true) + "\n";
   }
   out += "```";
+  if (totalGames > 0)
+    out += "\n\xF0\x9F\x91\x91 *" + rows[0].name + "* holds the top spot";
   return out;
 }
 
@@ -124,10 +130,12 @@ void cmdScoreboard(const String& envId) {
 void cmdUndo(const String& envId) {
   UndoResult u = dbUndo();
   if (!u.ok) { ackWithText(envId, "Nothing to undo - no match recorded yet.", false); return; }
-  String msg = "\xE2\x86\xA9\xEF\xB8\x8F Undid: *" + u.winnerName + "* beat *" + u.loserName + "*  " +
-               String(u.winnerScore) + "-" + String(u.loserScore) + "\n";
-  msg += "> " + u.winnerName + "  " + String((int)lroundf(u.winnerRating)) + "\n";
-  msg += "> " + u.loserName + "  " + String((int)lroundf(u.loserRating));
+  String wm = "<@" + u.winnerId + ">";
+  String lm = "<@" + u.loserId + ">";
+  String msg = "\xE2\x86\xA9\xEF\xB8\x8F Match undone: " + wm + " vs " + lm + "  *" +
+               String(u.winnerScore) + "\xE2\x80\x93" + String(u.loserScore) + "* is off the books\n";
+  msg += "> " + wm + " back to *" + String((int)lroundf(u.winnerRating)) + "*  \xC2\xB7  " +
+         lm + " back to *" + String((int)lroundf(u.loserRating)) + "*";
   ackWithText(envId, msg, true);
 }
 
@@ -152,8 +160,9 @@ void cmdRegister(const String& envId, const String& text) {
   int cap = mc < 8 ? mc : 8;
   for (int i = 0; i < cap; i++) {
     String nm = handles[i].length() ? handles[i] : ids[i];
-    if (dbRegister(ids[i].c_str(), nm.c_str())) added += (added.length() ? ", " : "") + nm;
-    else already += (already.length() ? ", " : "") + nm;
+    String men = "<@" + ids[i] + ">";  // proper Slack mention in the reply
+    if (dbRegister(ids[i].c_str(), nm.c_str())) added += (added.length() ? ", " : "") + men;
+    else already += (already.length() ? ", " : "") + men;
   }
   String out = "";
   if (added.length()) out += "Registered: " + added;
@@ -168,7 +177,10 @@ void cmdScore(const String& envId, const String& text) {
   parseCommandText(text, ids, handles, mc, vals, vc, 4);
 
   if (mc != 2 || vc != 2) {
-    ackWithText(envId, "Usage: `/score @you 21 @opponent 15`\nGive exactly two players and two scores.", false);
+    ackWithText(envId,
+                "Usage: `/score @you 21 @opponent 15`\nGive exactly two players and two scores.\n"
+                "_Tip: pick each player from Slack's autocomplete popup - a typed @name that isn't autocompleted doesn't count as a mention._",
+                false);
     return;
   }
   if (ids[0] == ids[1]) { ackWithText(envId, "A player can't play against themselves. \xF0\x9F\x8F\x93", false); return; }
@@ -185,13 +197,14 @@ void cmdScore(const String& envId, const String& text) {
   else { winId = ids[1]; loseId = ids[0]; ws = vals[1]; ls = vals[0]; }
 
   MatchResult r = dbRecord(winId.c_str(), loseId.c_str(), ws, ls);
-  String wName = String((const char*)(gDB["players"][winId]["name"] | winId.c_str()));
-  String lName = String((const char*)(gDB["players"][loseId]["name"] | loseId.c_str()));
   int d = (int)lroundf(r.delta);
 
-  String msg = "\xF0\x9F\x8F\x93 *" + wName + "* beat *" + lName + "*  " + String(ws) + "-" + String(ls) + "\n";
-  msg += "> " + wName + "  " + String((int)lroundf(r.winnerRating)) + "  (+" + String(d) + ")\n";
-  msg += "> " + lName + "  " + String((int)lroundf(r.loserRating)) + "  (-" + String(d) + ")";
+  // <@UID> renders as a real, clickable Slack mention of the player.
+  String wm = "<@" + winId + ">";
+  String lm = "<@" + loseId + ">";
+  String msg = "\xF0\x9F\x8F\x93 " + wm + " defeated " + lm + "  *" + String(ws) + "\xE2\x80\x93" + String(ls) + "*\n";
+  msg += "> \xE2\x96\xB2 " + wm + " \xE2\x86\x92 *" + String((int)lroundf(r.winnerRating)) + "*  (+" + String(d) + ")\n";
+  msg += "> \xE2\x96\xBC " + lm + " \xE2\x86\x92 *" + String((int)lroundf(r.loserRating)) + "*  (\xE2\x88\x92" + String(d) + ")";
   ackWithText(envId, msg, true);
 }
 
