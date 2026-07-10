@@ -1,7 +1,11 @@
 // Player store, persisted to the ESP32 flash (LittleFS) as /elo.json.
 // Held in one in-memory JSON document; re-serialised on every change.
 // Shape: { "players": { "<slackId>": {name,rating,wins,losses} },
-//          "lastMatch": {winner,loser,scores,ratings_before} }   // for /undo
+//          "lastMatch": {a,b,score_a,score_b,ratings_before} }   // for /undo
+//
+// Scores are SETS: "/score @a 3 @b 2" is five rated games. wins/losses
+// count sets won/lost. A player's K factor starts at ELO_K_NEW and drops to
+// ELO_K_ESTABLISHED once they have ELO_PROVISIONAL_GAMES sets behind them.
 //
 // NOTE on ArduinoJson: it stores `const char*` keys and values BY POINTER
 // (no copy). Anything that must outlive the caller (player keys, names, the
@@ -16,8 +20,14 @@
 #ifndef ELO_START
 #define ELO_START 1000
 #endif
-#ifndef ELO_K
-#define ELO_K 32
+#ifndef ELO_K_NEW
+#define ELO_K_NEW 32             // K while provisional
+#endif
+#ifndef ELO_K_ESTABLISHED
+#define ELO_K_ESTABLISHED 16     // K once established
+#endif
+#ifndef ELO_PROVISIONAL_GAMES
+#define ELO_PROVISIONAL_GAMES 20 // sets played before a player is established
 #endif
 
 #define MAX_PLAYERS 40
@@ -33,22 +43,25 @@ struct Row {
 };
 
 struct MatchResult {
-  float winnerRating;
-  float loserRating;
-  float delta;
+  float ratingA;
+  float ratingB;
+  float deltaA;
+  float deltaB;
 };
 
 struct UndoResult {
   bool ok;
-  String winnerId;   // Slack user ids, for <@id> mentions in the reply
-  String loserId;
-  String winnerName;
-  String loserName;
-  long winnerScore;
-  long loserScore;
-  float winnerRating;
-  float loserRating;
+  String aId;   // Slack user ids, for <@id> mentions in the reply
+  String bId;
+  long scoreA;
+  long scoreB;
+  float ratingA;  // restored (pre-match) ratings
+  float ratingB;
 };
+
+inline int kFor(int games) {
+  return games < ELO_PROVISIONAL_GAMES ? ELO_K_NEW : ELO_K_ESTABLISHED;
+}
 
 inline void dbLoad() {
   if (LittleFS.exists(DB_PATH)) {
@@ -91,66 +104,90 @@ inline bool dbRegister(const char* id, const char* name) {
   return true;
 }
 
-inline MatchResult dbRecord(const char* winId, const char* loseId, long ws, long ls) {
+// Rate a series: setsA/setsB are the sets each player won.
+inline MatchResult dbRecordSeries(const char* idA, const char* idB,
+                                  long setsA, long setsB) {
   JsonObject players = gDB["players"].as<JsonObject>();
-  float wBefore = players[winId]["rating"] | (float)ELO_START;
-  float lBefore = players[loseId]["rating"] | (float)ELO_START;
-  float wr = wBefore, lr = lBefore;
-  float delta = eloApply(&wr, &lr, ELO_K);
-  players[winId]["rating"] = wr;
-  players[loseId]["rating"] = lr;
-  players[winId]["wins"] = (int)(players[winId]["wins"] | 0) + 1;
-  players[loseId]["losses"] = (int)(players[loseId]["losses"] | 0) + 1;
+  float ra = players[idA]["rating"] | (float)ELO_START;
+  float rb = players[idB]["rating"] | (float)ELO_START;
+  float raBefore = ra, rbBefore = rb;
+  int gamesA = (int)(players[idA]["wins"] | 0) + (int)(players[idA]["losses"] | 0);
+  int gamesB = (int)(players[idB]["wins"] | 0) + (int)(players[idB]["losses"] | 0);
 
-  // Remember this match so /undo can reverse it (single-level).
+  float da, db;
+  eloApplySeries(&ra, &rb, setsA, setsB, kFor(gamesA), kFor(gamesB), &da, &db);
+
+  players[idA]["rating"] = ra;
+  players[idB]["rating"] = rb;
+  players[idA]["wins"] = (long)(players[idA]["wins"] | 0) + setsA;
+  players[idA]["losses"] = (long)(players[idA]["losses"] | 0) + setsB;
+  players[idB]["wins"] = (long)(players[idB]["wins"] | 0) + setsB;
+  players[idB]["losses"] = (long)(players[idB]["losses"] | 0) + setsA;
+
+  // Remember this series so /undo can reverse it (single-level).
   JsonObject lm = gDB["lastMatch"].to<JsonObject>();
-  lm["winner"] = String(winId);   // copy
-  lm["loser"] = String(loseId);   // copy
-  lm["winner_score"] = ws;
-  lm["loser_score"] = ls;
-  lm["winner_rating_before"] = wBefore;
-  lm["loser_rating_before"] = lBefore;
+  lm["a"] = String(idA);   // copy
+  lm["b"] = String(idB);   // copy
+  lm["score_a"] = setsA;
+  lm["score_b"] = setsB;
+  lm["a_rating_before"] = raBefore;
+  lm["b_rating_before"] = rbBefore;
 
   dbSave();
-  return {wr, lr, delta};
+  return {ra, rb, da, db};
 }
 
-// Reverse the most recent match (if any). Restores exact pre-match ratings.
+// Reverse the most recent series (if any). Restores exact pre-match ratings.
 inline UndoResult dbUndo() {
   UndoResult u;
   u.ok = false;
   if (!gDB["lastMatch"].is<JsonObject>()) return u;
 
   JsonObject m = gDB["lastMatch"].as<JsonObject>();
-  String winId = String((const char*)(m["winner"] | ""));
-  String loseId = String((const char*)(m["loser"] | ""));
-  float wBefore = m["winner_rating_before"] | (float)ELO_START;
-  float lBefore = m["loser_rating_before"] | (float)ELO_START;
-  u.winnerScore = m["winner_score"] | 0;
-  u.loserScore = m["loser_score"] | 0;
+  String aId, bId;
+  long sa, sb, winsA, lossesA, winsB, lossesB;
+  float raBefore, rbBefore;
+
+  if (m["a"].is<const char*>()) {  // current format: sets
+    aId = String((const char*)m["a"]);
+    bId = String((const char*)m["b"]);
+    sa = m["score_a"] | 0;
+    sb = m["score_b"] | 0;
+    raBefore = m["a_rating_before"] | (float)ELO_START;
+    rbBefore = m["b_rating_before"] | (float)ELO_START;
+    winsA = sa; lossesA = sb; winsB = sb; lossesB = sa;
+  } else {  // legacy format (pre-sets firmware): winner/loser, one game
+    aId = String((const char*)(m["winner"] | ""));
+    bId = String((const char*)(m["loser"] | ""));
+    sa = m["winner_score"] | 0;
+    sb = m["loser_score"] | 0;
+    raBefore = m["winner_rating_before"] | (float)ELO_START;
+    rbBefore = m["loser_rating_before"] | (float)ELO_START;
+    winsA = 1; lossesA = 0; winsB = 0; lossesB = 1;
+  }
 
   JsonObject players = gDB["players"].as<JsonObject>();
-  if (players[winId].is<JsonObject>()) {
-    players[winId]["rating"] = wBefore;
-    int w = players[winId]["wins"] | 0;
-    players[winId]["wins"] = w > 0 ? w - 1 : 0;
-    u.winnerName = String((const char*)(players[winId]["name"] | winId.c_str()));
-  } else {
-    u.winnerName = winId;
+  if (players[aId].is<JsonObject>()) {
+    players[aId]["rating"] = raBefore;
+    long w = players[aId]["wins"] | 0;
+    long l = players[aId]["losses"] | 0;
+    players[aId]["wins"] = w > winsA ? w - winsA : 0;
+    players[aId]["losses"] = l > lossesA ? l - lossesA : 0;
   }
-  if (players[loseId].is<JsonObject>()) {
-    players[loseId]["rating"] = lBefore;
-    int l = players[loseId]["losses"] | 0;
-    players[loseId]["losses"] = l > 0 ? l - 1 : 0;
-    u.loserName = String((const char*)(players[loseId]["name"] | loseId.c_str()));
-  } else {
-    u.loserName = loseId;
+  if (players[bId].is<JsonObject>()) {
+    players[bId]["rating"] = rbBefore;
+    long w = players[bId]["wins"] | 0;
+    long l = players[bId]["losses"] | 0;
+    players[bId]["wins"] = w > winsB ? w - winsB : 0;
+    players[bId]["losses"] = l > lossesB ? l - lossesB : 0;
   }
 
-  u.winnerId = winId;
-  u.loserId = loseId;
-  u.winnerRating = wBefore;
-  u.loserRating = lBefore;
+  u.aId = aId;
+  u.bId = bId;
+  u.scoreA = sa;
+  u.scoreB = sb;
+  u.ratingA = raBefore;
+  u.ratingB = rbBefore;
   u.ok = true;
   gDB.as<JsonObject>().remove("lastMatch");
   dbSave();

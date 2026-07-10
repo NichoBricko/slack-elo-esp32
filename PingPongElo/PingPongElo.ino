@@ -28,10 +28,13 @@ bool gConnected = false;
 unsigned long gLastAttempt = 0;
 
 // ---- text helpers ---------------------------------------------------------
-String pad(const String& s, int w, bool right) {
-  String r = s;
-  while ((int)r.length() < w) r = right ? " " + r : r + " ";
-  return r;
+// "> ▲ <@U1> → *1016*  (+16)" — arrow and sign follow the player's actual
+// delta: with per-player K and set-counting, even a series winner can drop.
+String ratingLine(const String& mention, float rating, float delta) {
+  bool up = delta >= 0;
+  int d = (int)lroundf(fabsf(delta));
+  return String("> ") + (up ? "\xE2\x96\xB2 " : "\xE2\x96\xBC ") + mention + " \xE2\x86\x92 *" +
+         String((int)lroundf(rating)) + "*  (" + (up ? "+" : "\xE2\x88\x92") + String(d) + ")";
 }
 
 // for display. Dots/underscores become spaces; each word gets a capital.
@@ -109,9 +112,29 @@ void ackWithText(const String& envId, const String& text, bool inChannel) {
   webSocket.sendTXT(s);
 }
 
-// Scoreboard reply as Block Kit: a large header, the monospace table in a
-// section (its code fence guarantees aligned columns), and a small footer.
-void ackScoreboard(const String& envId, const String& table, const String& footer) {
+// One cell of a Slack `table` block.
+void addCell(JsonArray row, const String& text) {
+  JsonObject c = row.add<JsonObject>();
+  c["type"] = "raw_text";
+  c["text"] = text;  // String → copied into the document
+}
+
+// ---- command handlers -----------------------------------------------------
+// Scoreboard as Block Kit: a large header, a native `table` block (real
+// columns — no monospace tricks, so alignment can't break), small footer.
+void cmdScoreboard(const String& envId) {
+  Row rows[MAX_PLAYERS];
+  int n = dbCollectSorted(rows);
+  if (n == 0) {
+    ackWithText(envId, "No games played yet. Log one with `/score @you 3 @opp 2`.", false);
+    return;
+  }
+
+  for (int i = 0; i < n; i++) rows[i].name = prettyName(rows[i].name);
+
+  int totalGames = 0;  // wins count sets, so this sums to total sets played
+  for (int i = 0; i < n; i++) totalGames += rows[i].wins;
+
   JsonDocument a;
   a["envelope_id"] = envId;
   JsonObject p = a["payload"].to<JsonObject>();
@@ -126,16 +149,34 @@ void ackScoreboard(const String& envId, const String& table, const String& foote
   ht["text"] = "\xF0\x9F\x8F\x93 Ping Pong Elo";
   ht["emoji"] = true;
 
-  JsonObject s = blocks.add<JsonObject>();
-  s["type"] = "section";
-  JsonObject st = s["text"].to<JsonObject>();
-  st["type"] = "mrkdwn";
-  st["text"] = table;
+  JsonObject t = blocks.add<JsonObject>();
+  t["type"] = "table";
+  JsonArray cs = t["column_settings"].to<JsonArray>();
+  const char* aligns[5] = {"right", "left", "right", "right", "right"};
+  for (int i = 0; i < 5; i++) cs.add<JsonObject>()["align"] = aligns[i];
+  JsonArray trs = t["rows"].to<JsonArray>();
+  JsonArray hr = trs.add<JsonArray>();
+  addCell(hr, "#");
+  addCell(hr, "Player");
+  addCell(hr, "Elo");
+  addCell(hr, "W");
+  addCell(hr, "L");
+  for (int i = 0; i < n; i++) {
+    JsonArray tr = trs.add<JsonArray>();
+    addCell(tr, String(i + 1));
+    addCell(tr, rows[i].name);
+    addCell(tr, String((int)lroundf(rows[i].rating)));
+    addCell(tr, String(rows[i].wins));
+    addCell(tr, String(rows[i].losses));
+  }
 
   JsonObject c = blocks.add<JsonObject>();
   c["type"] = "context";
   JsonObject ce = c["elements"].to<JsonArray>().add<JsonObject>();
   ce["type"] = "mrkdwn";
+  String footer = "_" + String(totalGames) + " games played_";
+  if (totalGames > 0)
+    footer = "\xF0\x9F\x91\x91 *" + rows[0].name + "* holds the top spot  \xC2\xB7  " + footer;
   ce["text"] = footer;
 
   String out;
@@ -143,53 +184,15 @@ void ackScoreboard(const String& envId, const String& table, const String& foote
   webSocket.sendTXT(out);
 }
 
-// ---- command handlers -----------------------------------------------------
-void cmdScoreboard(const String& envId) {
-  Row rows[MAX_PLAYERS];
-  int n = dbCollectSorted(rows);
-  if (n == 0) {
-    ackWithText(envId, "No games played yet. Log one with `/score @you 21 @opp 15`.", false);
-    return;
-  }
-
-  for (int i = 0; i < n; i++) rows[i].name = prettyName(rows[i].name);
-
-  int nameW = 6;  // name column stretches to the longest player name
-  for (int i = 0; i < n; i++)
-    if ((int)rows[i].name.length() > nameW) nameW = rows[i].name.length();
-
-  int totalGames = 0;  // every match adds exactly one win
-  for (int i = 0; i < n; i++) totalGames += rows[i].wins;
-
-  const char* GAP = "    ";  // 4-space gutter between columns
-  String header = pad("#", 2, true) + GAP + pad("Player", nameW, false) + GAP +
-                  pad("Elo", 4, true) + GAP + pad("W", 2, true) + GAP + pad("L", 2, true);
-  String sep = "";
-  for (int i = 0; i < (int)header.length(); i++) sep += "-";
-
-  String table = "```\n" + header + "\n" + sep + "\n";
-  for (int i = 0; i < n; i++) {
-    table += pad(String(i + 1), 2, true) + GAP + pad(rows[i].name, nameW, false) + GAP +
-             pad(String((int)lroundf(rows[i].rating)), 4, true) + GAP +
-             pad(String(rows[i].wins), 2, true) + GAP + pad(String(rows[i].losses), 2, true) + "\n";
-  }
-  table += "```";
-
-  String footer = "_" + String(totalGames) + " games played_";
-  if (totalGames > 0)
-    footer = "\xF0\x9F\x91\x91 *" + rows[0].name + "* holds the top spot  \xC2\xB7  " + footer;
-  ackScoreboard(envId, table, footer);
-}
-
 void cmdUndo(const String& envId) {
   UndoResult u = dbUndo();
   if (!u.ok) { ackWithText(envId, "Nothing to undo - no match recorded yet.", false); return; }
-  String wm = "<@" + u.winnerId + ">";
-  String lm = "<@" + u.loserId + ">";
-  String msg = "\xE2\x86\xA9\xEF\xB8\x8F Match undone: " + wm + " vs " + lm + "  *" +
-               String(u.winnerScore) + "\xE2\x80\x93" + String(u.loserScore) + "* is off the books\n";
-  msg += "> " + wm + " back to *" + String((int)lroundf(u.winnerRating)) + "*  \xC2\xB7  " +
-         lm + " back to *" + String((int)lroundf(u.loserRating)) + "*";
+  String am = "<@" + u.aId + ">";
+  String bm = "<@" + u.bId + ">";
+  String msg = "\xE2\x86\xA9\xEF\xB8\x8F Match undone: " + am + " vs " + bm + "  *" +
+               String(u.scoreA) + "\xE2\x80\x93" + String(u.scoreB) + "* is off the books\n";
+  msg += "> " + am + " back to *" + String((int)lroundf(u.ratingA)) + "*  \xC2\xB7  " +
+         bm + " back to *" + String((int)lroundf(u.ratingB)) + "*";
   ackWithText(envId, msg, true);
 }
 
@@ -232,33 +235,38 @@ void cmdScore(const String& envId, const String& text) {
 
   if (mc != 2 || vc != 2) {
     ackWithText(envId,
-                "Usage: `/score @you 21 @opponent 15`\nGive exactly two players and two scores.\n"
+                "Usage: `/score @you 3 @opponent 2`\nGive both players and the *sets* each of them won.\n"
                 "_Tip: pick each player from Slack's autocomplete popup - a typed @name that isn't autocompleted doesn't count as a mention._",
                 false);
     return;
   }
   if (ids[0] == ids[1]) { ackWithText(envId, "A player can't play against themselves. \xF0\x9F\x8F\x93", false); return; }
-  if (vals[0] == vals[1]) { ackWithText(envId, "Ping pong games can't tie - one score must be higher.", false); return; }
+
+  long setsA = vals[0], setsB = vals[1];
+  if (setsA + setsB == 0) { ackWithText(envId, "Log at least one set - e.g. `/score @you 3 @opponent 2`.", false); return; }
+  if (setsA > 9 || setsB > 9) {
+    ackWithText(envId, "Scores are *sets won*, not points - a 3\xE2\x80\x93""2 series is `/score @you 3 @opponent 2`.", false);
+    return;
+  }
 
   String n0 = handles[0].length() ? handles[0] : ids[0];
   String n1 = handles[1].length() ? handles[1] : ids[1];
   if (!dbExists(ids[0].c_str())) dbRegister(ids[0].c_str(), n0.c_str());
   if (!dbExists(ids[1].c_str())) dbRegister(ids[1].c_str(), n1.c_str());
 
-  String winId, loseId;
-  long ws, ls;
-  if (vals[0] > vals[1]) { winId = ids[0]; loseId = ids[1]; ws = vals[0]; ls = vals[1]; }
-  else { winId = ids[1]; loseId = ids[0]; ws = vals[1]; ls = vals[0]; }
-
-  MatchResult r = dbRecord(winId.c_str(), loseId.c_str(), ws, ls);
-  int d = (int)lroundf(r.delta);
+  MatchResult r = dbRecordSeries(ids[0].c_str(), ids[1].c_str(), setsA, setsB);
 
   // <@UID> renders as a real, clickable Slack mention of the player.
-  String wm = "<@" + winId + ">";
-  String lm = "<@" + loseId + ">";
-  String msg = "\xF0\x9F\x8F\x93 " + wm + " defeated " + lm + "  *" + String(ws) + "\xE2\x80\x93" + String(ls) + "*\n";
-  msg += "> \xE2\x96\xB2 " + wm + " \xE2\x86\x92 *" + String((int)lroundf(r.winnerRating)) + "*  (+" + String(d) + ")\n";
-  msg += "> \xE2\x96\xBC " + lm + " \xE2\x86\x92 *" + String((int)lroundf(r.loserRating)) + "*  (\xE2\x88\x92" + String(d) + ")";
+  String am = "<@" + ids[0] + ">";
+  String bm = "<@" + ids[1] + ">";
+  String head;
+  if (setsA > setsB)
+    head = "\xF0\x9F\x8F\x93 " + am + " defeated " + bm + "  *" + String(setsA) + "\xE2\x80\x93" + String(setsB) + "*";
+  else if (setsB > setsA)
+    head = "\xF0\x9F\x8F\x93 " + bm + " defeated " + am + "  *" + String(setsB) + "\xE2\x80\x93" + String(setsA) + "*";
+  else
+    head = "\xF0\x9F\x8F\x93 " + am + " and " + bm + " split the series  *" + String(setsA) + "\xE2\x80\x93" + String(setsB) + "*";
+  String msg = head + "\n" + ratingLine(am, r.ratingA, r.deltaA) + "\n" + ratingLine(bm, r.ratingB, r.deltaB);
   ackWithText(envId, msg, true);
 }
 

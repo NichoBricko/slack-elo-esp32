@@ -11,5 +11,7 @@
 #define SLACK_APP_TOKEN "xapp-..."
 
 // --- optional tuning (uncomment to override defaults) ---
-// #define ELO_K 32        // bigger = ratings swing faster per game
-// #define ELO_START 1000  // rating each new player begins at
+// #define ELO_K_NEW 32             // K while provisional (ratings move fast)
+// #define ELO_K_ESTABLISHED 16     // K once established (ratings stabilise)
+// #define ELO_PROVISIONAL_GAMES 20 // sets played before a player counts as established
+// #define ELO_START 1000           // rating each new player begins at

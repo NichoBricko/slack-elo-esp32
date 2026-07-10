@@ -6,15 +6,20 @@ posts the rankings, and remembers everything across power cycles.
 
 | Command | What it does |
 |---|---|
-| `/score @you 21 @opponent 15` | Records a game. Higher score wins; both ratings update. |
+| `/score @you 3 @opponent 2` | Records a series: the numbers are **sets won** by each player. Every set counts as one rated game (3–2 = five games). |
 | `/undo` | Reverses the most recent `/score`. |
 | `/scoreboard` | Posts the current rankings. |
 | `/register @alice @bob` | Adds players. (Also happens automatically the first time someone appears in a `/score`.) |
 | `/register` | Lists who's currently tracked. |
 
-Ratings use standard Elo: `E = 1 / (1 + 10^((opp − you)/400))`, then
-`new = old + K·(result − E)`. Beating a stronger opponent earns more points;
-the winner gains exactly what the loser drops.
+Ratings use standard Elo over the series: `E = 1 / (1 + 10^((opp − you)/400))`
+is the expected score per set, and a series of n sets updates
+`new = old + K·(setsWon − n·E)`. Beating a stronger opponent earns more. Like
+chess (FIDE), **K decays**: a provisional player moves at K=40 until they've
+played 30 sets, then stabilises at K=20 — newcomers find their level quickly,
+veterans' ratings stay steady. One consequence worth knowing: a favourite who
+wins a series *narrower* than their rating predicts (say 3–2 over a much
+weaker player) can still lose a few points — that's real Elo, not a bug.
 
 ---
 
@@ -68,8 +73,8 @@ The ESP32 talks to Slack through a Slack "app." You create it once.
        always_online: true
      slash_commands:
        - command: /score
-         description: Record a ping pong match result
-         usage_hint: "@you 21 @opponent 15"
+         description: Record a ping pong series (sets won per player)
+         usage_hint: "@you 3 @opponent 2"
          should_escape: true
        - command: /undo
          description: Undo the most recent recorded match
@@ -175,16 +180,17 @@ WiFi drops or Slack rotates the connection, and starts on power-up.
 ## Using it
 
 ```
-/score @me 21 @colleague 15     → records the game, updates both ratings
-/scoreboard                     → shows the ranked table
-/undo                           → reverses the last /score (e.g. a typo)
-/register @alice @bob           → pre-adds players
-/register                       → lists tracked players
+/score @me 3 @colleague 2     → records a 5-set series (3 sets to me, 2 to them)
+/scoreboard                   → shows the ranked table
+/undo                         → reverses the last /score (e.g. a typo)
+/register @alice @bob         → pre-adds players
+/register                     → lists tracked players
 ```
 
-Winners are decided by the higher score, so the order you name players in
-`/score` doesn't matter. Anyone not yet tracked is added automatically the
-first time they appear in a `/score`.
+Scores are **sets, not points** — enter how many sets each player won, in the
+same order as the names (a `2 - 2` split is fine and rates as a draw). Anyone
+not yet tracked is added automatically the first time they appear in a
+`/score`. The W/L columns on the scoreboard count sets won and lost.
 
 ## How the scoreboard survives reboots
 
@@ -204,7 +210,9 @@ Optional `#define`s you can add to `config.h`:
 
 | Define | Default | Meaning |
 |---|---|---|
-| `ELO_K` | `32` | Bigger = ratings swing faster per game. |
+| `ELO_K_NEW` | `32` | K while a player is provisional — ratings move fast. |
+| `ELO_K_ESTABLISHED` | `16` | K once established — ratings stabilise. |
+| `ELO_PROVISIONAL_GAMES` | `20` | Sets played before a player counts as established. |
 | `ELO_START` | `1000` | Rating each new player begins at. |
 
 ## Good to know
