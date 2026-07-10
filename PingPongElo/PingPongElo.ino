@@ -92,39 +92,74 @@ void ackWithText(const String& envId, const String& text, bool inChannel) {
   webSocket.sendTXT(s);
 }
 
+// Scoreboard reply as Block Kit: a large header, the monospace table in a
+// section (its code fence guarantees aligned columns), and a small footer.
+void ackScoreboard(const String& envId, const String& table, const String& footer) {
+  JsonDocument a;
+  a["envelope_id"] = envId;
+  JsonObject p = a["payload"].to<JsonObject>();
+  p["response_type"] = "in_channel";
+  p["text"] = "Ping Pong Elo scoreboard";  // notification/accessibility fallback
+  JsonArray blocks = p["blocks"].to<JsonArray>();
+
+  JsonObject h = blocks.add<JsonObject>();
+  h["type"] = "header";
+  JsonObject ht = h["text"].to<JsonObject>();
+  ht["type"] = "plain_text";
+  ht["text"] = "\xF0\x9F\x8F\x93 Ping Pong Elo";
+  ht["emoji"] = true;
+
+  JsonObject s = blocks.add<JsonObject>();
+  s["type"] = "section";
+  JsonObject st = s["text"].to<JsonObject>();
+  st["type"] = "mrkdwn";
+  st["text"] = table;
+
+  JsonObject c = blocks.add<JsonObject>();
+  c["type"] = "context";
+  JsonObject ce = c["elements"].to<JsonArray>().add<JsonObject>();
+  ce["type"] = "mrkdwn";
+  ce["text"] = footer;
+
+  String out;
+  serializeJson(a, out);
+  webSocket.sendTXT(out);
+}
+
 // ---- command handlers -----------------------------------------------------
-String buildScoreboard() {
+void cmdScoreboard(const String& envId) {
   Row rows[MAX_PLAYERS];
   int n = dbCollectSorted(rows);
-  if (n == 0) return "No games played yet. Log one with `/score @you 21 @opp 15`.";
+  if (n == 0) {
+    ackWithText(envId, "No games played yet. Log one with `/score @you 21 @opp 15`.", false);
+    return;
+  }
 
-  int nameW = 6;
+  int nameW = 6;  // name column stretches to the longest player name
   for (int i = 0; i < n; i++)
     if ((int)rows[i].name.length() > nameW) nameW = rows[i].name.length();
 
   int totalGames = 0;  // every match adds exactly one win
   for (int i = 0; i < n; i++) totalGames += rows[i].wins;
 
-  String header = pad("#", 2, true) + "  " + pad("Player", nameW, false) + "  " +
-                  pad("Elo", 4, true) + "  " + pad("W", 3, true) + "  " + pad("L", 3, true);
+  const char* GAP = "    ";  // 4-space gutter between columns
+  String header = pad("#", 2, true) + GAP + pad("Player", nameW, false) + GAP +
+                  pad("Elo", 4, true) + GAP + pad("W", 2, true) + GAP + pad("L", 2, true);
   String sep = "";
   for (int i = 0; i < (int)header.length(); i++) sep += "-";
 
-  String out = "\xF0\x9F\x8F\x93 *Ping Pong Elo*  \xC2\xB7  _" + String(totalGames) + " games played_\n";
-  out += "```\n" + header + "\n" + sep + "\n";
+  String table = "```\n" + header + "\n" + sep + "\n";
   for (int i = 0; i < n; i++) {
-    out += pad(String(i + 1), 2, true) + "  " + pad(rows[i].name, nameW, false) + "  " +
-           pad(String((int)lroundf(rows[i].rating)), 4, true) + "  " +
-           pad(String(rows[i].wins), 3, true) + "  " + pad(String(rows[i].losses), 3, true) + "\n";
+    table += pad(String(i + 1), 2, true) + GAP + pad(rows[i].name, nameW, false) + GAP +
+             pad(String((int)lroundf(rows[i].rating)), 4, true) + GAP +
+             pad(String(rows[i].wins), 2, true) + GAP + pad(String(rows[i].losses), 2, true) + "\n";
   }
-  out += "```";
-  if (totalGames > 0)
-    out += "\n\xF0\x9F\x91\x91 *" + rows[0].name + "* holds the top spot";
-  return out;
-}
+  table += "```";
 
-void cmdScoreboard(const String& envId) {
-  ackWithText(envId, buildScoreboard(), true);
+  String footer = "_" + String(totalGames) + " games played_";
+  if (totalGames > 0)
+    footer = "\xF0\x9F\x91\x91 *" + rows[0].name + "* holds the top spot  \xC2\xB7  " + footer;
+  ackScoreboard(envId, table, footer);
 }
 
 void cmdUndo(const String& envId) {
