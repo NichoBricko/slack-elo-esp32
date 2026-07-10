@@ -34,6 +34,23 @@ String pad(const String& s, int w, bool right) {
   return r;
 }
 
+// for display. Dots/underscores become spaces; each word gets a capital.
+// Non-ASCII bytes (UTF-8 continuations) are left untouched.
+String prettyName(const String& raw) {
+  String out = raw;
+  bool cap = true;
+  for (unsigned int i = 0; i < out.length(); i++) {
+    char c = out.charAt(i);
+    if (c == '.' || c == '_') { out.setCharAt(i, ' '); cap = true; }
+    else if (c == ' ') cap = true;
+    else if (cap) {
+      if ((unsigned char)c < 0x80) out.setCharAt(i, toupper(c));
+      cap = false;
+    }
+  }
+  return out;
+}
+
 // Parse "<@U1|alice> 21 <@U2|bob> 15" into mentions + integers.
 // Counts ALL occurrences (so callers can require exactly two of each);
 // only the first `maxN` are stored.
@@ -135,6 +152,8 @@ void cmdScoreboard(const String& envId) {
     return;
   }
 
+  for (int i = 0; i < n; i++) rows[i].name = prettyName(rows[i].name);
+
   int nameW = 6;  // name column stretches to the longest player name
   for (int i = 0; i < n; i++)
     if ((int)rows[i].name.length() > nameW) nameW = rows[i].name.length();
@@ -186,7 +205,7 @@ void cmdRegister(const String& envId, const String& text) {
     if (n == 0) { ackWithText(envId, "No players registered yet. Try `/register @alice @bob`.", false); return; }
     String out = "*Registered players:*";
     for (int i = 0; i < n; i++)
-      out += "\n\xE2\x80\xA2 " + rows[i].name + "  (" + String((int)lroundf(rows[i].rating)) + ")";
+      out += "\n\xE2\x80\xA2 " + prettyName(rows[i].name) + "  (" + String((int)lroundf(rows[i].rating)) + ")";
     ackWithText(envId, out, false);
     return;
   }
